@@ -75,18 +75,25 @@ def append_test(result, time_limit, difficulty):
 # ── stats computation ────────────────────────────────────────────────────────
 
 def _sparkline(wpms):
+    blocks = " ▁▂▃▄▅▆▇█"
     if len(wpms) < 2:
         return ""
     lo, hi = min(wpms), max(wpms)
-    chars = ["_", "-", "~", "^"]
     if hi == lo:
-        return " ".join(["-"] * len(wpms))
-    result = []
-    for v in wpms:
-        norm = (v - lo) / (hi - lo)
-        idx = min(3, int(norm * 4))
-        result.append(chars[idx])
-    return " ".join(result)
+        return blocks[8] * len(wpms)
+    return "".join(blocks[1 + min(7, int((v - lo) / (hi - lo) * 8))] for v in wpms)
+
+
+def _daily(tests):
+    """Average WPM per calendar day, chronological. Returns [(iso_date, wpm), ...]."""
+    by_day = {}
+    for t in tests:
+        ts = t.get("ts")
+        if not ts:
+            continue
+        day = ts[:10]
+        by_day.setdefault(day, []).append(t.get("wpm", 0))
+    return [(day, sum(v) / len(v)) for day, v in sorted(by_day.items())]
 
 
 def _streak(tests):
@@ -153,6 +160,7 @@ def compute_stats(profile):
         "avg_wpm_recent": None,
         "avg_acc": None,
         "sparkline": "",
+        "daily": [],
         "per_diff": {},
         "streak": 0,
     }
@@ -177,8 +185,11 @@ def compute_stats(profile):
     # avg accuracy (all tests)
     s["avg_acc"] = sum(t.get("acc", 0) for t in tests) / len(tests)
 
-    # sparkline (last 10)
+    # sparkline (last 10) — fallback for very short history / tiny terminals
     s["sparkline"] = _sparkline([t.get("wpm", 0) for t in recent])
+
+    # per-day averages across all history (for the progress chart)
+    s["daily"] = _daily(tests)
 
     # per-difficulty averages
     for diff in ("easy", "medium", "hard"):

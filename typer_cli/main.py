@@ -2,6 +2,7 @@ import curses
 import time
 import argparse
 import sys
+import math
 
 from typer_cli.sentences import generate
 from typer_cli.update import get_update_info
@@ -53,6 +54,162 @@ def putc(win, y, w, text, cp=0, attr=0):
 
 def hline(win, y, x, n, cp=C_BORDER):
     put(win, y, x, "-" * n, cp)
+
+
+BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def block_sparkline(vals):
+    if len(vals) < 2:
+        return ""
+    lo, hi = min(vals), max(vals)
+    if hi == lo:
+        return BLOCKS[8] * len(vals)
+    return "".join(BLOCKS[1 + min(7, int((v - lo) / (hi - lo) * 8))] for v in vals)
+
+
+def draw_daily_chart(scr, y, w, dw, daily, rows):
+    """Multi-row per-day WPM column chart with a fixed, labeled scale.
+
+    Always spans the full divider width: shows a continuous run of calendar
+    days ending on the most recent practice day, with blank columns for days
+    that had no tests. Returns lines consumed (caption + rows + axis + dates).
+    """
+    from datetime import date, timedelta
+
+    gutter = 5  # "123 ┤"
+    x0 = cx(w, dw)                 # align with the surrounding dividers
+    cols = max(1, dw - gutter)
+
+    # build a full-width calendar window ending on the latest practice day
+    data = {d: v for d, v in daily}
+    last_day = date.fromisoformat(daily[-1][0])
+    days = [last_day - timedelta(days=i) for i in range(cols - 1, -1, -1)]
+    vals = [data.get(d.isoformat()) for d in days]  # None = no tests that day
+
+    present = [v for v in vals if v is not None]
+    vmax, vmin = max(present), min(present)
+    if vmax <= vmin:
+        top, floor = vmax, max(0.0, vmax - 10.0)
+    else:
+        span = vmax - vmin
+        top, floor = vmax, max(0.0, vmin - span * 0.25)
+    rng = (top - floor) or 1.0
+    top_i, floor_i = int(round(top)), int(floor)
+    if top_i <= floor_i:
+        top_i = floor_i + 1
+    mid_i = int(round((top + floor) / 2))
+
+    total_sub = rows * 8
+    heights = [0 if v is None
+               else (int(round(max(0.0, min(1.0, (v - floor) / rng)) * total_sub)) or 1)
+               for v in vals]
+
+    # caption
+    putc(scr, y, w, "wpm per day", C_DIM)
+
+    # bars, drawn top row to bottom row
+    for r in range(rows):
+        c = rows - 1 - r  # cell index from the bottom for this screen row
+        if c == rows - 1:
+            lab = f"{top_i:>3}"
+        elif c == 0:
+            lab = f"{floor_i:>3}"
+        elif c == rows // 2:
+            lab = f"{mid_i:>3}"
+        else:
+            lab = "   "
+        axis = "┤" if lab.strip() else "│"
+        cells = []
+        for sub in heights:
+            full, rem = divmod(sub, 8)
+            if c < full:
+                cells.append(BLOCKS[8])
+            elif c == full and rem:
+                cells.append(BLOCKS[rem])
+            else:
+                cells.append(" ")
+        yy = y + 1 + r
+        put(scr, yy, x0, lab + " " + axis, C_DIM)
+        put(scr, yy, x0 + gutter, "".join(cells), C_ACCENT, curses.A_BOLD)
+
+    # baseline (full width)
+    ay = y + 1 + rows
+    put(scr, ay, x0 + gutter - 1, "└" + "─" * cols, C_BORDER)
+
+    # date endpoints
+    d0 = days[0].strftime("%b %-d")
+    d1 = days[-1].strftime("%b %-d")
+    put(scr, ay + 1, x0 + gutter, d0, C_DIM)
+    if d1 != d0 and cols > len(d0) + len(d1) + 1:
+        put(scr, ay + 1, x0 + gutter + cols - len(d1), d1, C_DIM)
+
+    return rows + 3
+
+
+def draw_test_graph(scr, y, w, dw, samples, rows):
+    """Per-second WPM column chart for a single completed test (monkeytype
+    style). Seconds that contained a typing error are drawn in red. Buckets
+    down to fit the width for long tests. Returns lines consumed."""
+    gutter = 5
+    cols = max(1, dw - gutter)
+
+    n = len(samples)
+    if n > cols:
+        # group consecutive seconds into `cols` buckets
+        cells = []
+        for i in range(cols):
+            lo, hi = i * n // cols, (i + 1) * n // cols
+            grp = samples[lo:hi] or [samples[min(i, n - 1)]]
+            cells.append((sum(s[1] for s in grp) / len(grp),
+                          sum(s[3] for s in grp)))
+    else:
+        cells = [(s[1], s[3]) for s in samples]
+    m = len(cells)
+
+    top = max((c[0] for c in cells), default=0) or 1.0
+    top_i, mid_i = int(round(top)), int(round(top / 2))
+    total_sub = rows * 8
+    heights = []
+    for wpm, _ in cells:
+        sub = int(round(min(1.0, wpm / top) * total_sub))
+        heights.append(sub if sub or wpm == 0 else 1)
+    err_col = [c[1] > 0 for c in cells]
+
+    x0 = cx(w, gutter + m)
+    putc(scr, y, w, "wpm per second", C_DIM)
+
+    for r in range(rows):
+        c = rows - 1 - r
+        if c == rows - 1:
+            lab = f"{top_i:>3}"
+        elif c == 0:
+            lab = "  0"
+        elif c == rows // 2:
+            lab = f"{mid_i:>3}"
+        else:
+            lab = "   "
+        axis = "┤" if lab.strip() else "│"
+        put(scr, y + 1 + r, x0, lab + " " + axis, C_DIM)
+        for i, sub in enumerate(heights):
+            full, rem = divmod(sub, 8)
+            if c < full:
+                ch = BLOCKS[8]
+            elif c == full and rem:
+                ch = BLOCKS[rem]
+            else:
+                continue
+            put(scr, y + 1 + r, x0 + gutter + i, ch,
+                C_BAD if err_col[i] else C_ACCENT, curses.A_BOLD)
+
+    ay = y + 1 + rows
+    put(scr, ay, x0 + gutter - 1, "└" + "─" * m, C_BORDER)
+    put(scr, ay + 1, x0 + gutter, "0s", C_DIM)
+    end_lbl = f"{samples[-1][0]}s"
+    if m > 2 + len(end_lbl) + 1:
+        put(scr, ay + 1, x0 + gutter + m - len(end_lbl), end_lbl, C_DIM)
+
+    return rows + 3
 
 
 def wrap(text, width):
@@ -147,7 +304,21 @@ def calc_acc(target, typed, keystrokes, errors, strict):
     return f"{ok / len(typed) * 100:.1f}%"
 
 
-def calc_results(target, typed, elapsed, keystrokes, errors, strict=False):
+def calc_consistency(raw_per_sec):
+    """monkeytype-style consistency: kogasa mapping of the coefficient of
+    variation of the per-second raw speed. 100% = perfectly even pace."""
+    vals = [r for r in raw_per_sec if r > 0]
+    if len(vals) < 2:
+        return 0.0
+    mean = sum(vals) / len(vals)
+    if mean <= 0:
+        return 0.0
+    var = sum((x - mean) ** 2 for x in vals) / len(vals)
+    cv = (var ** 0.5) / mean
+    return max(0.0, min(100.0, 100.0 * (1 - math.tanh(cv + cv ** 3 / 3 + cv ** 5 / 5))))
+
+
+def calc_results(target, typed, elapsed, keystrokes, errors, strict=False, samples=None):
     n = min(len(typed), len(target))
     ok = sum(1 for i in range(n) if typed[i] == target[i])
     bad = n - ok
@@ -164,9 +335,12 @@ def calc_results(target, typed, elapsed, keystrokes, errors, strict=False):
     for i in range(n):
         if typed[i] != target[i]:
             errs[target[i]] = errs.get(target[i], 0) + 1
+    samples = samples or []
     return dict(wpm=w, raw=rw, acc=a, ok=ok, bad=bad,
                 missed=max(0, len(target) - len(typed)),
-                chars=len(typed), time=elapsed, errs=errs)
+                chars=len(typed), time=elapsed, errs=errs,
+                samples=samples,
+                consistency=calc_consistency([s[2] for s in samples]))
 
 
 def draw_stats(scr, y, w, target, typed, elapsed, remain, keystrokes, errors, strict):
@@ -250,6 +424,11 @@ def test(scr, ti, di, update_info=None, theme_name="default", strict=False):
     started = False
     t0 = 0.0
 
+    # per-second samples for the results graph: (sec, wpm, raw, errs_that_sec)
+    samples = []
+    last_tick = 0
+    prev_ok = prev_keys = prev_errs = 0
+
     settings_y = 0
     hit_regions = []
     user_name = read_profile().get("name", "")
@@ -258,6 +437,23 @@ def test(scr, ti, di, update_info=None, theme_name="default", strict=False):
         now = time.time()
         elapsed = (now - t0) if started else 0.0
         remain = tlimit - elapsed
+
+        # sample once per elapsed second (captures the per-second pace)
+        if started:
+            cur_sec = int(elapsed)
+            if cur_sec > last_tick:
+                ok_now = sum(1 for i in range(min(len(typed), len(target)))
+                             if typed[i] == target[i])
+                interval = cur_sec - last_tick
+                samples.append((
+                    cur_sec,
+                    ((ok_now - prev_ok) / 5) / (interval / 60),
+                    ((keystrokes - prev_keys) / 5) / (interval / 60),
+                    errors - prev_errs,
+                ))
+                prev_ok, prev_keys, prev_errs = ok_now, keystrokes, errors
+                last_tick = cur_sec
+
         done = started and elapsed >= tlimit
         if done:
             break
@@ -437,7 +633,7 @@ def test(scr, ti, di, update_info=None, theme_name="default", strict=False):
     sys.stdout.write("\033[0 q")
     sys.stdout.flush()
     elapsed = time.time() - t0 if started else 0.001
-    return calc_results(target, typed, elapsed, keystrokes, errors, strict), ti, di, theme_name
+    return calc_results(target, typed, elapsed, keystrokes, errors, strict, samples), ti, di, theme_name
 
 
 # ── name prompt ──────────────────────────────────────────────────────────────
@@ -521,6 +717,9 @@ def show_results(scr, r, ti, di, race=None):
     has_errs = bool(r['errs'])
     acp = C_GOOD if r['acc'] >= 90 else C_BAD
 
+    samples = r.get('samples') or []
+    con_str = f"{r.get('consistency', 0):.0f}%" if len(samples) >= 2 else "-"
+
     # leaderboard data
     top3 = race["top3"] if race else []
     avg_delta = race["avg_delta"] if race else 0.0
@@ -530,7 +729,24 @@ def show_results(scr, r, ti, di, race=None):
         scr.erase()
         h, w = scr.getmaxyx()
 
-        content_h = 21 + (2 if has_errs else 0)
+        # fit the largest WPM-over-time graph the terminal allows. when a graph
+        # shows it stands in for the divider under the headline WPM (base_core
+        # excludes that divider; the no-graph case adds it back below).
+        extra = 2 if has_errs else 0
+        lead = 2 if top3 else 0
+        base_core = 15 + extra + lead
+        graph_rows = 0
+        line_graph = False
+        if len(samples) >= 2 and w >= 30:
+            for gr in (5, 4, 3, 2):
+                if base_core + gr + 4 <= h - 2:
+                    graph_rows = gr
+                    break
+            if not graph_rows and base_core + 2 <= h - 2:
+                line_graph = True
+        graph_block = (graph_rows + 4) if graph_rows else 2  # line/divider both 2
+
+        content_h = base_core + graph_block
         y = max(1, (h - content_h) // 2)
 
         # title
@@ -551,17 +767,31 @@ def show_results(scr, r, ti, di, race=None):
             putc(scr, y, w, wpm_str, C_ACCENT, curses.A_BOLD)
         y += 2
 
-        # divider
         dw = min(38, w - 10)
-        putc(scr, y, w, "-" * dw, C_BORDER)
-        y += 2
+
+        # WPM-over-time graph (monkeytype-style). when shown it replaces the
+        # divider that would otherwise sit under the headline WPM.
+        if graph_rows:
+            y += draw_test_graph(scr, y, w, dw, samples, graph_rows)
+            y += 1
+        elif line_graph:
+            sl = block_sparkline([s[1] for s in samples])
+            label = "wpm/s  "
+            sx = cx(w, len(label) + len(sl))
+            put(scr, y, sx, label, C_DIM)
+            put(scr, y, sx + len(label), sl, C_ACCENT, curses.A_BOLD)
+            y += 2
+        else:
+            putc(scr, y, w, "-" * dw, C_BORDER)
+            y += 2
 
         # stats — two columns, centered
         gap = "     "
         rows = [
             ("wpm  ", f"{r['wpm']:.1f}", C_ACCENT, "raw  ", f"{r['raw']:.1f}", C_STAT),
-            ("acc  ", f"{r['acc']:.1f}%", acp,      "time ", f"{r['time']:.1f}s", C_ACCENT),
+            ("acc  ", f"{r['acc']:.1f}%", acp,      "con  ", con_str, C_STAT),
             ("ok   ", str(r['ok']), C_GOOD,         "err  ", str(r['bad']), C_BAD),
+            ("time ", f"{r['time']:.1f}s", C_ACCENT, "miss ", str(r['missed']), C_DIM),
         ]
         for l_label, l_val, l_cp, r_label, r_val, r_cp in rows:
             line = l_label + l_val + gap + r_label + r_val
@@ -609,8 +839,8 @@ def show_results(scr, r, ti, di, race=None):
         # mode
         putc(scr, y, w, f"{TIMES[ti]}s  {DIFFS[di]}", C_DIM)
 
-        # missed chars
-        if has_errs:
+        # missed chars (skip if it would collide with the bottom hint)
+        if has_errs and y + 2 <= h - 2:
             y += 2
             top = sorted(r['errs'].items(), key=lambda x: -x[1])[:6]
             putc(scr, y, w, "missed: " + "  ".join(f"'{c}'x{n}" for c, n in top), C_DIM)
@@ -655,7 +885,16 @@ def show_stats(scr):
         lx = cx(w, dw)
         rx = lx + dw // 2
 
-        content_h = 22
+        # pick the largest chart that fits the terminal height; 0 = single-line
+        daily = stats.get("daily", [])
+        chart_rows = 0
+        if dw >= 22 and len(daily) >= 2:
+            for r in (7, 6, 5, 4, 3):
+                if h >= 25 + r:
+                    chart_rows = r
+                    break
+
+        content_h = (24 + chart_rows) if chart_rows else 22
         y = max(1, (h - content_h) // 2)
 
         # title
@@ -715,18 +954,25 @@ def show_stats(scr):
             hline(scr, y, cx(w, dw), dw)
             y += 2
 
-            # sparkline
-            if stats["sparkline"]:
-                label = "last 10  "
-                sl = stats["sparkline"]
-                sx = cx(w, len(label) + len(sl))
-                put(scr, y, sx, label, C_DIM)
-                put(scr, y, sx + len(label), sl, C_ACCENT, curses.A_BOLD)
-                y += 2
-
-                # divider
+            # progress chart (per-day WPM across history)
+            if chart_rows:
+                y += draw_daily_chart(scr, y, w, dw, daily, chart_rows)
+                y += 1
                 hline(scr, y, cx(w, dw), dw)
                 y += 2
+            else:
+                # fallback: single-line block sparkline for short terminals
+                # or very short history (fewer than 2 practice days)
+                series = [v for _, v in daily]
+                sl = block_sparkline(series) if len(series) >= 2 else stats["sparkline"]
+                if sl:
+                    label = "wpm  "
+                    sx = cx(w, len(label) + len(sl))
+                    put(scr, y, sx, label, C_DIM)
+                    put(scr, y, sx + len(label), sl, C_ACCENT, curses.A_BOLD)
+                    y += 2
+                    hline(scr, y, cx(w, dw), dw)
+                    y += 2
 
             # per-difficulty breakdown
             diff_colors = {"easy": C_GOOD, "medium": C_STAT, "hard": C_BAD}
